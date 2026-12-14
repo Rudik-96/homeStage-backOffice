@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const { getFirestore } = require("firebase-admin/firestore");
 const { defineSecret } = require("firebase-functions/params");
 
@@ -22,20 +23,36 @@ function readSubscription(subscriber) {
   if (!entitlement || !isStillActive(entitlement)) return null;
   const generations = GENERATIONS_PER_PLAN[entitlement.product_identifier];
   if (!generations) return null;
+  // Same key as the HomeStage server: designs of one subscription are counted in subscriptionUsage/{usageKey}.
+  const firstPurchase = subscriber?.subscriptions?.[entitlement.product_identifier]?.original_purchase_date ?? "";
+  const usageKey = crypto
+    .createHash("sha256")
+    .update(entitlement.product_identifier + "|" + (firstPurchase || subscriber?.original_app_user_id || ""))
+    .digest("hex");
   return {
     productId: entitlement.product_identifier,
     generations,
     periodStart: entitlement.purchase_date ?? "",
+    usageKey,
   };
 }
 
+// Same as the HomeStage server: used pack designs are counted in packUsage/{packKey},
+// packKey comes from the very first pack purchase.
 function countPackGenerations(subscriber) {
   let total = 0;
+  const all = [];
   for (const [productId, list] of Object.entries(subscriber?.non_subscriptions ?? {})) {
     const perPack = GENERATIONS_PER_PACK[productId];
-    if (perPack && Array.isArray(list)) total += perPack * list.length;
+    if (perPack && Array.isArray(list)) {
+      total += perPack * list.length;
+      all.push(...list);
+    }
   }
-  return total;
+  const first = all.sort((a, b) => String(a.purchase_date).localeCompare(String(b.purchase_date)))[0];
+  const firstId = first?.store_transaction_id ?? first?.id ?? subscriber?.original_app_user_id ?? "";
+  const packKey = total > 0 ? crypto.createHash("sha256").update("packs|" + firstId).digest("hex") : null;
+  return { packGenerations: total, packKey };
 }
 
 async function readPurchases(uid) {
@@ -45,29 +62,45 @@ async function readPurchases(uid) {
   });
   if (!response.ok) throw new Error("RevenueCat: HTTP " + response.status);
   const subscriber = (await response.json()).subscriber;
-  return { subscription: readSubscription(subscriber), packGenerations: countPackGenerations(subscriber) };
+  return { subscription: readSubscription(subscriber), ...countPackGenerations(subscriber) };
+}
+
+// The phone of this user (devices/{deviceKey} lists its uids). Purchases belong to the phone:
+// its RevenueCat user is "device_<deviceKey>".
+async function findPhone(uid) {
+  const snapshot = await getFirestore().collection("devices").where("uids", "array-contains", uid).get();
+  const seenAt = (doc) => doc.data().lastSeenAt?.toMillis?.() ?? 0;
+  const latest = snapshot.docs.sort((a, b) => seenAt(b) - seenAt(a))[0];
+  return latest ? { key: latest.id, data: latest.data() } : null;
 }
 
 async function getPlanStatus(uid) {
-  const user = (await getFirestore().collection("users").doc(uid).get()).data() ?? {};
-  const freeLeft = Math.max(0, FREE_GENERATIONS - (user.freeGenerationsUsed ?? 0));
+  const db = getFirestore();
+  const [user, phone] = await Promise.all([
+    db.collection("users").doc(uid).get().then((snapshot) => snapshot.data() ?? {}),
+    findPhone(uid),
+  ]);
+  const device = phone?.data ?? null;
+  const freeUsed = Math.max(user.freeGenerationsUsed ?? 0, device?.freeGenerationsUsed ?? 0);
+  const freeLeft = Math.max(0, FREE_GENERATIONS - freeUsed);
   if (user.plan === "paid") return { tester: true, subscription: null, packLeft: 0, freeLeft };
 
   let purchases = null;
   try {
-    purchases = await readPurchases(uid);
+    purchases = await readPurchases(phone ? "device_" + phone.key : uid);
   } catch (error) {
     console.warn("[planStatus] could not check purchases:", error?.message ?? error);
   }
-  const gifts = user.giftGenerations ?? 0;
-  const packUsed = user.packGenerationsUsed ?? 0;
+  // Gifts are counted on the user, bought packs in packUsage/{packKey}.
+  const giftLeft = Math.max(0, (user.giftGenerations ?? 0) - (user.giftGenerationsUsed ?? 0));
   if (!purchases) {
-    return { unknown: true, subscription: null, packLeft: Math.max(0, gifts - packUsed), freeLeft };
+    return { unknown: true, subscription: null, packLeft: giftLeft, freeLeft };
   }
 
-  const { subscription, packGenerations } = purchases;
-  const isSamePeriod = subscription && user.paidPeriodStart === subscription.periodStart;
-  const used = isSamePeriod ? user.paidGenerationsUsed ?? 0 : 0;
+  const { subscription, packGenerations, packKey } = purchases;
+  const usage = subscription ? (await db.collection("subscriptionUsage").doc(subscription.usageKey).get()).data() ?? {} : null;
+  const boughtUsed = packKey ? ((await db.collection("packUsage").doc(packKey).get()).data() ?? {}).used ?? 0 : 0;
+  const used = subscription && usage.periodStart === subscription.periodStart ? usage.used ?? 0 : 0;
   return {
     subscription: subscription
       ? {
@@ -76,7 +109,7 @@ async function getPlanStatus(uid) {
           left: Math.max(0, subscription.generations - used),
         }
       : null,
-    packLeft: Math.max(0, packGenerations + gifts - packUsed),
+    packLeft: giftLeft + Math.max(0, packGenerations - boughtUsed),
     freeLeft,
   };
 }

@@ -19,7 +19,7 @@ const DAYS_SHOWN = 14;
 const YEREVAN_HOURS = 4;
 const MAX_USERS = 500;
 const MAX_GIFT = 100;
-const COUNTERS = ["freeGenerationsUsed", "paidGenerationsUsed", "packGenerationsUsed"];
+const COUNTERS = ["freeGenerationsUsed", "paidGenerationsUsed", "packGenerationsUsed", "giftGenerationsUsed"];
 
 const db = () => getFirestore(); // HomeStage data
 const officeDb = () => getFirestore("backoffice"); // back office data
@@ -271,6 +271,25 @@ async function log(admin, action, uid, details) {
     .catch((error) => console.warn("[admin] could not write the log:", error?.message));
 }
 
+// The HomeStage server counts designs in different places (functions/helpers/plans.js there):
+// a subscription in subscriptionUsage/{usageKey}, bought packs in packUsage/{usageKey}
+// (for a short time in Dec 2026: on the phone in devices/{deviceKey}), gifts on the user.
+// null = give a gift design instead.
+function whereItWasCounted(feedback, userRef) {
+  if (feedback.counter === "paidGenerationsUsed" && feedback.usageKey) {
+    return { ref: db().collection("subscriptionUsage").doc(feedback.usageKey), field: "used" };
+  }
+  if (feedback.counter === "packGenerationsUsed" && feedback.usageKey) {
+    return { ref: db().collection("packUsage").doc(feedback.usageKey), field: "used" };
+  }
+  if (feedback.counter === "packGenerationsUsed") {
+    const ref = feedback.deviceKey ? db().collection("devices").doc(feedback.deviceKey) : userRef;
+    return { ref, field: "packGenerationsUsed" };
+  }
+  if (feedback.counter === "giftGenerationsUsed") return { ref: userRef, field: "giftGenerationsUsed" };
+  return null;
+}
+
 async function resolveFeedback(admin, id, decision) {
   if (typeof id !== "string" || !id) throw new HttpsError("invalid-argument", "id required");
   if (!["refund", "reject"].includes(decision)) {
@@ -284,10 +303,17 @@ async function resolveFeedback(admin, id, decision) {
     let gaveBack = false;
     if (decision === "refund" && COUNTERS.includes(feedback.counter)) {
       const userRef = db().collection("users").doc(feedback.uid);
-      const user = (await transaction.get(userRef)).data() ?? {};
-      const used = user[feedback.counter] ?? 0;
-      if (used > 0) {
-        transaction.set(userRef, { [feedback.counter]: used - 1 }, { merge: true });
+      const place = whereItWasCounted(feedback, userRef);
+      if (place) {
+        const used = ((await transaction.get(place.ref)).data() ?? {})[place.field] ?? 0;
+        if (used > 0) {
+          transaction.set(place.ref, { [place.field]: used - 1 }, { merge: true });
+          gaveBack = true;
+        }
+      } else {
+        // The free design (Apple remembers it on the iPhone, it cannot be given again) and old
+        // feedback that does not say where it was counted: the person gets 1 gift design instead.
+        transaction.set(userRef, { giftGenerations: FieldValue.increment(1) }, { merge: true });
         gaveBack = true;
       }
     }
