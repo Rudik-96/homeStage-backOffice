@@ -45,7 +45,8 @@ function countPackGenerations(subscriber) {
   for (const [productId, list] of Object.entries(subscriber?.non_subscriptions ?? {})) {
     const perPack = GENERATIONS_PER_PACK[productId];
     if (perPack && Array.isArray(list)) {
-      total += perPack * list.length;
+      // A pack Apple gave the money back for is not counted.
+      total += perPack * list.filter((item) => !item.refunded_at).length;
       all.push(...list);
     }
   }
